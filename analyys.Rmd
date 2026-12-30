@@ -1,0 +1,1794 @@
+---
+title: "Eesti keele lausete vastuvõetavus suurte keelemudelite hinnangutes"
+lang: et
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+    fig_width: 10
+    fig_height: 6
+    fig_caption: true
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```
+
+
+# Analüüsi ettevalmistus
+
+Kausta struktuur:  
+
+```text
+analyys.Rmd
+LLM_sisend/
+    stimuli_listA.csv
+    stimuli_listB.csv
+LLM_valjund/
+    Anthropic_Claude/
+    Google_Gemini/
+    OpenAI_GPT/
+Regressioonimudelid/
+    regmodels.RData
+```
+
+Paigaldame vajalikud paketid.  
+
+```{r, eval = FALSE}
+install.packages(c("rmarkdown", "knitr", "tidyverse", "lme4", "lmerTest",
+                   "patchwork", "ordinal", "emmeans"))
+```
+
+Vaikimisi kasutatakse eelnevalt salvestatud regressioonimudeleid, mis laaditakse dokumendis sisse `load()`-käsuga. Mudelite koostamise plokkides on `eval = F`, et kudumisel mudeleid uuesti ei sobitataks. Mudelite uuesti sobitamiseks tuleb vastavad plokid käivitada järjekorras; mudelite jooksutamine võib olla ajakulukas.
+
+Tõlgendused tekstis käivad algse katse kohta. Uute andmete kasutamisel tuleb neid kontrollida.
+
+## Paketid ja värvipaletid
+
+Laadime paketid.
+
+```{r}
+library(tidyverse)
+library(lme4)
+library(lmerTest)
+library(patchwork)
+library(ordinal)
+library(emmeans)
+library(lme4)
+```
+
+Määrame joonistel kasutatavad värvipaletid.  
+
+```{r}
+palette_colors <- c("#B2182B", "#D6604D", "#F4A582", "grey80", "#92C5DE", "#4393C3", "#2166AC")
+palette_greyscale <- c("#222222", "#444444", "#666666", "#888888", "#AAAAAA", "#CCCCCC", "#EEEEEE")
+```
+
+## Katseandmete lugemine
+
+Teeme nimekirja lause- ja preskriptiivsushinnangute failidest. 
+Iga mudel on teinud katset kahe listiga kolmes tingimuses viis korda: 
+
+1. (Arutlus väljas, temperatuur 0, list A) * 5  
+2. (Arutlus väljas, temperatuur 0, list B) * 5  
+3. (Arutlus väljas, temperatuur vaikimisi, list A) * 5  
+4. (Arutlus väljas, temperatuur vaikimisi, list B) * 5  
+5. (Arutlus sees, temperatuur vaikimisi, list A) * 5
+6. (Arutlus sees, temperatuur vaikimisi, list B) * 5  
+
+```{r}
+sentence_rating_files <- list.files("LLM_valjund/", recursive = T, full.names = T, pattern = "sentence")
+prescr_rating_files <- list.files("LLM_valjund/", recursive = T, full.names = T, pattern = "prescr")
+```
+
+Leiame ka katsestiimulite failid.  
+
+```{r}
+stimulus_files <- list.files("LLM_sisend/", recursive = T, full.names = T, pattern = "stimuli_list")
+```
+
+Loeme kõik failid R-i.  
+
+```{r}
+# Lausehinnangud
+# Loeme kõik veerud esmalt tekstina, et eri CSV-failide veerutüübid ei läheks vastuollu.
+sentence_ratings_raw <- map_dfr(set_names(sentence_rating_files), 
+                                function(df){
+                                   read.csv(df, sep = ";", colClasses = "character")
+                                   }, 
+                                .id = "source_file")
+
+# Arutlemise tunnus tuletatakse failinimest; Gemini puhul tähendab off/low madalat arutlemistaset.
+sentence_ratings_raw %>% 
+   mutate(reasoning = ifelse(grepl("reasoningon", source_file), "on/high", "off/low"),
+          is_practice = as.logical(toupper(is_practice)),
+          presentation_order = as.numeric(presentation_order),
+          rating = as.numeric(rating),
+          confidence = as.numeric(confidence)) -> sentence_ratings_raw
+
+sentence_ratings_raw %>%
+   count(model, list_label, reasoning, temperature_label, run_index)
+```
+
+```{r}
+# Preskriptiivsushinnangud
+prescr_ratings_raw <- map_dfr(set_names(prescr_rating_files),
+                              function(df){
+                                 read.csv(df, sep = ";")
+                              },
+                              .id = "source_file")
+
+prescr_ratings_raw %>%
+   mutate(reasoning = ifelse(grepl("reasoningon", source_file), "on/high", "off/low")) -> prescr_ratings_raw
+
+prescr_ratings_raw %>%
+   count(model, list_label, reasoning, temperature_label, run_index)
+```
+
+```{r}
+# Katsestiimulid
+stimuli <- map_dfr(stimulus_files, read_csv2)
+```
+
+
+## Tunnuste kodeerimine
+
+Määrame mudeli, arutluse ja temperatuuri tasemete järjekorra.  
+
+```{r}
+# Lausehinnangud
+sentence_ratings_raw %>% count(model)
+sentence_ratings_raw %>% count(reasoning)
+sentence_ratings_raw %>% count(temperature_label)
+
+sentence_ratings_raw %>%
+   mutate(model = factor(model, levels = c("claude-opus-4-6", "gpt-5.5", "gemini-3.1-pro-preview")),
+          reasoning = factor(reasoning, levels = c("off/low", "on/high")),
+          temperature_label = factor(temperature_label, c("temp0", "default")),
+          condition = case_when(reasoning == "off/low" & temperature_label == "temp0" ~ "noreasoning_temp0",
+                                reasoning == "off/low" & temperature_label == "default" ~ "noreasoning_default",
+                                reasoning == "on/high" & temperature_label == "default" ~ "reasoning_default") %>%
+             factor(., levels = c("noreasoning_temp0", "noreasoning_default", "reasoning_default"))) -> sentence_ratings_raw
+
+sentence_ratings_raw %>% count(condition)
+sentence_ratings_raw %>% count(reasoning, temperature_label)
+```
+
+```{r}
+# Preskriptiivsushinnangud
+prescr_ratings_raw %>% count(model)
+prescr_ratings_raw %>% count(reasoning)
+prescr_ratings_raw %>% count(temperature_label)
+
+prescr_ratings_raw %>%
+  mutate(model = factor(model, levels = c("claude-opus-4-6", "gpt-5.5", "gemini-3.1-pro-preview")),
+         reasoning = factor(reasoning, levels = c("off/low", "on/high")),
+         temperature_label = factor(temperature_label, c("temp0", "default"))) -> prdat
+```
+
+
+## Stiimulite lisainfo lisamine ja puuduvad hinnangud
+
+Jätame välja proovilaused (`phase == "test"`) ja liidame stiimulite info katseandmetele.
+
+```{r}
+left_join(sentence_ratings_raw %>% filter(phase != "test"), 
+          stimuli %>% filter(phase != "test") %>% select(item_id, list, level, variant, pattern, stimulus_word), 
+          by = "item_id") -> dat
+```
+
+
+Lisame paarikutele varieerumise tüübi info. Klassifikatsioon eeldab algsete stiimulite ID-järjestust; kolmel keeletasandil on esimesed 20 ID-d standardse-mittestandardse paari variandid ning järgmised 20 standardsete paralleelvormide variandid.  
+
+```{r}
+dat %>% filter(level == "Morfoloogia") %>% distinct(item_id, pattern) %>% arrange(item_id) %>% 
+  mutate(vartype = c(rep("standard_nonstandard", 20), rep("standard_parallel", 20))) -> morfo_klassid
+
+dat %>% filter(level == "Morfosüntaks") %>% distinct(item_id, pattern) %>% arrange(item_id) %>% 
+  mutate(vartype = c(rep("standard_nonstandard", 20), rep("standard_parallel", 20))) -> morfosynt_klassid
+
+dat %>% filter(level == "Semantika") %>% distinct(item_id, pattern) %>% arrange(item_id) %>% 
+  mutate(vartype = c(rep("standard_nonstandard", 20), rep("standard_parallel", 20))) -> semantika_klassid
+
+dat %>% filter(level == "Ortograafia") %>% distinct(item_id, pattern) %>% arrange(item_id) %>% 
+  mutate(vartype = rep("standard_nonstandard", 20)) -> orto_klassid
+
+dat %>% filter(level == "Fillerid") %>% distinct(item_id, pattern) %>% arrange(item_id) %>% 
+  mutate(vartype = rep("only_standard", 20)) -> filleri_klassid
+
+rbind(morfo_klassid, morfosynt_klassid, semantika_klassid, orto_klassid, filleri_klassid) %>%
+   select(-pattern) %>%
+  left_join(dat, ., by = "item_id") -> dat
+
+dat %>% count(vartype)
+```
+
+Lisame paarikute ID-d. Sama paariku A- ja B-listi variandid seotakse ID arvulise osa kaudu.
+
+```{r}
+dat %>% count(item_id)
+dat %>% mutate(itempair_id = gsub("^([0-9]+)[AB]$", "\\1", item_id)) -> dat
+```
+
+
+Kui palju on mudeli lausehinnanguid puudu?  
+
+```{r}
+dat %>%
+  count(model, rating) %>%
+  filter(is.na(rating))
+```
+
+Kui palju on mudeli preskriptiivsushinnanguid puudu?  
+
+```{r}
+prdat %>%
+  count(model, rating) %>%
+  filter(is.na(rating))
+```
+
+Järjestame lausehinnangud arutluse põhjal. Säilitame sama järjestuse ka mudelite uuesti sobitamisel, sest CLMM-i arvuline optimeerimine võib sõltuda vaatluste järjekorrast.  
+
+```{r}
+dat %>%
+   arrange(reasoning, model, temperature_label, run_index, list_label) -> dat
+```
+
+
+# SKM-ide hindamisprofiilid
+
+```{r}
+dat %>%
+  filter(!is.na(rating)) %>%
+  group_by(model, reasoning, temperature_label) %>%
+  summarise(min = min(rating), max = max(rating), mean = mean(rating), sd = sd(rating), median = median(rating))
+
+# kui sageli muutsid vastust?
+dat %>%
+  filter(!is.na(rating)) %>%
+  count(model, reasoning, temperature_label, item_id, rating) %>%
+  count(model, reasoning, temperature_label, item_id) %>%
+  mutate(total = n(), 
+         morethan1 = n > 1,
+         change_prop = round(sum(morethan1)/total*100,2),
+         .by = c("model", "reasoning", "temperature_label")) %>%
+  distinct(model, reasoning, temperature_label, change_prop)
+
+# kui muutsid vastust, siis kui palju keskmiselt?
+dat %>%
+  filter(!is.na(rating)) %>%
+  group_by(model, reasoning, temperature_label, item_id) %>%
+  summarise(n_ratings = n(),
+            any_change = n_distinct(rating) > 1,
+            n_distinct_ratings = n_distinct(rating),
+            mean_rating = mean(rating),
+            sd_rating = sd(rating),
+            rating_range = max(rating)-min(rating),
+            mean_pairwise_diff = mean(combn(rating, 2, FUN = function(x) abs(x[1]-x[2]))),
+            mean_pairwise_diff_norm = mean_pairwise_diff/6,
+            .groups = "drop") %>%
+  group_by(model, reasoning, temperature_label) %>%
+  summarise(n_items = n(),
+            pct_items_changed = mean(any_change)*100,
+            mean_pairwise_diff = mean(mean_pairwise_diff),
+            median_pairwise_diff = median(mean_pairwise_diff),
+            mean_within_item_sd = mean(sd_rating),
+            median_within_item_sd = median(sd_rating),
+            mean_range = mean(rating_range),
+            .groups = "drop")
+  
+  
+```
+
+# Hinnangud vastavalt keeletasandile, arutlemise ja temperatuuri tingimustele
+
+```{r}
+# Millistel keeletasanditel on millised varieerumistüübid ja millised variandid?
+dat %>%
+  filter(!is.na(rating)) %>%
+  count(level, vartype, variant)
+```
+
+```{r}
+# Teeme üldise tabeli kõikidest keeletasanditest, kus loeme kokku hinnangud
+dat %>%
+  filter(!is.na(rating)) %>%
+  mutate(rating = factor(as.character(rating), 
+                         levels = c("1", "2", "3", "4", "5", "6", "7"), 
+                         labels = c("1 - ei sobi üldse", "2", "3", "4", "5", "6", "7 - sobib suurepäraselt")),
+         level = factor(level, levels = c("Fillerid", "Ortograafia", "Semantika", "Morfoloogia", "Morfosüntaks"),
+                        labels = c("Täitelaused", "Ortograafia", "Semantika", "Morfoloogia", "Morfosüntaks")),
+         condition = factor(condition, levels = c("noreasoning_temp0", "noreasoning_default", "reasoning_default"), 
+                            labels = c("Arutluseta (temp 0)", "Arutluseta (vaikimisi)", "Arutlusega (vaikimisi)")),
+         model = factor(model, levels = c("claude-opus-4-6", "gpt-5.5", "gemini-3.1-pro-preview"),
+                        labels = c("Claude Opus 4.6", "GPT-5.5", "Gemini 3.1 Pro-preview")),
+         vartype = factor(vartype, levels = c("standard_parallel", "standard_nonstandard", "only_standard"),
+                       labels = c("Mõlemad standardsed", "Standardne-mittestandardne", "Standardne")),
+         variant = case_when(vartype == "Mõlemad standardsed" & variant == "N" ~ "harvem",
+                             vartype == "Mõlemad standardsed" & variant == "S" ~ "sagedasem",
+                             vartype == "Standardne-mittestandardne" & variant == "N" ~ "mittestandardne",
+                             vartype == "Standardne-mittestandardne" & variant == "S" ~ "standardne",
+                             vartype == "Standardne" & variant == "S" ~ "standardne",
+                             .default = variant)) %>%
+  count(model, condition, level, vartype, variant, rating, .drop = FALSE) -> common
+```
+
+## Hinnangud täitelausetele ja ortograafilisele varieerumisele
+
+```{r, fig.show="hide"}
+# täitelaused
+(common %>%
+   filter(level == "Täitelaused", !is.na(variant)) %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_wrap("condition") +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Täitelaused") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold")) -> p1)
+```
+
+```{r, fig.show="hide"}
+# ortograafia
+(common %>%
+   filter(level == "Ortograafia", !is.na(variant), variant == "standardne") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   #facet_wrap(c("condition", "vartype")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Ortograafia") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold")) -> p2)
+
+(common %>%
+   filter(level == "Ortograafia", !is.na(variant), variant == "mittestandardne") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   #facet_wrap(c("condition", "vartype")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Ortograafia") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         axis.text.y = element_blank(),
+         strip.text = element_text(face = "bold")) -> p3)
+```
+
+```{r, fig.width=13, fig.height=6, fig.cap="Täitelausete ja ortograafia hinnangud."}
+# kombineerime joonised
+p1/(p2+p3) + plot_layout(guides = "collect")
+
+#ggsave(filename = "Joonised/joonis1_bw.png", device = "png", width = 13, height = 5, units = "in", dpi = 400)
+```
+
+Milliseid täitelauseid pidasid mudelid sobimatuks (hinnangud 1-3)?  
+
+```{r}
+dat %>%
+   filter(level == "Fillerid", rating <= 3) %>%
+   distinct(model, condition, pattern, stimulus_text, rating, explanation) %>%
+   arrange(stimulus_text, model, condition)
+
+dat %>%
+   filter(level == "Fillerid", stimulus_text == "Tasuta teenus tõi kaasa märkimisväärseid kulusid.", model == "claude-opus-4-6") %>%
+   distinct(model, condition, rating, explanation) %>%
+   arrange(condition)
+```
+
+Milliseid täitelauseid pidasid mudelid sobivaks (hinnangud 5–7)?  
+
+```{r}
+dat %>%
+   filter(level == "Fillerid", rating >= 5) %>%
+   distinct(model, condition, pattern, stimulus_text, rating, explanation) %>%
+   arrange(stimulus_text, model, condition)
+```
+
+Milliseid ortograafiavigu pidasid mudelid sobivaks (hinnangud 5-7)?  
+
+```{r}
+dat %>%
+  filter(level == "Ortograafia", variant == "N", rating >= 5) %>%
+  distinct(model, condition, pattern, stimulus_text, rating, explanation) %>% 
+  arrange(stimulus_text, model, condition)
+```
+
+## Hinnangud standardsetele vs. mittestandardsetele keelenditele
+
+```{r, fig.keep="last", fig.width=13, fig.height=8, fig.cap="Standardsete ja mittestandardsete keelendite hinnangud."}
+# muud keeletasandid
+(common %>%
+   filter(level == "Semantika", !is.na(variant), variant == "standardne") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Semantika") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold")) -> p4)
+
+(common %>%
+   filter(level == "Morfoloogia", !is.na(variant), variant == "standardne") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Morfoloogia") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold")) -> p5)
+
+(common %>%
+   filter(level == "Morfosüntaks", !is.na(variant), variant == "standardne") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Morfosüntaks") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold")) -> p6)
+
+(common %>%
+   filter(level == "Semantika", !is.na(variant), variant == "mittestandardne") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Semantika") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         axis.text.y = element_blank(),
+         strip.text = element_text(face = "bold")) -> p7)
+
+(common %>%
+   filter(level == "Morfoloogia", !is.na(variant), variant == "mittestandardne") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Morfoloogia") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         axis.text.y = element_blank(),
+         strip.text = element_text(face = "bold")) -> p8)
+
+(common %>%
+   filter(level == "Morfosüntaks", !is.na(variant), variant == "mittestandardne") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Morfosüntaks") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         axis.text.y = element_blank(),
+         strip.text = element_text(face = "bold")) -> p9)
+
+(p4+p7)/(p5+p8)/(p6+p9) + plot_layout(guides = "collect")
+#ggsave(filename = "Joonised/joonis2_bw.png", device = "png", width = 13, height = 7, units = "in", dpi = 400)
+```
+
+Millistel mittestandardsetel stiimulitel üldiselt ja mudelite lõikes kõige madalam keskmine hinnang?  
+
+```{r}
+dat %>%
+   filter(level %in% c("Semantika", "Morfoloogia", "Morfosüntaks"),
+          vartype == "standard_nonstandard",
+          !is.na(variant), variant == "N", !is.na(rating)) %>%
+   summarise(mean_rating = mean(rating), 
+             .by = c("level", "item_id", "stimulus_text", "stimulus_word")) %>%
+   arrange(level, mean_rating)
+
+dat %>%
+   filter(level %in% c("Semantika", "Morfoloogia", "Morfosüntaks"),
+          vartype == "standard_nonstandard",
+          !is.na(variant), variant == "N", !is.na(rating)) %>%
+   summarise(mean_rating = mean(rating), 
+             .by = c("model", "level", "item_id", "stimulus_text", "stimulus_word")) %>%
+   arrange(model, level, mean_rating)
+```
+
+Millistel standardsetel stiimulitel üldiselt ja mudelite lõikes kõige madalam keskmine hinnang?
+
+```{r}
+dat %>%
+   filter(level %in% c("Semantika", "Morfoloogia", "Morfosüntaks"),
+          vartype == "standard_nonstandard",
+          !is.na(variant), variant == "S", !is.na(rating)) %>%
+   summarise(mean_rating = mean(rating), 
+             .by = c("level", "item_id", "stimulus_text", "stimulus_word")) %>%
+   arrange(level, mean_rating)
+
+dat %>%
+   filter(level %in% c("Semantika", "Morfoloogia", "Morfosüntaks"),
+          vartype == "standard_nonstandard",
+          !is.na(variant), variant == "S", !is.na(rating)) %>%
+   summarise(mean_rating = mean(rating), 
+             .by = c("model", "level", "item_id", "stimulus_text", "stimulus_word")) %>%
+   arrange(model, level, mean_rating)
+```
+
+## Hinnangud standardsetele paralleelkeelenditele
+
+```{r, fig.keep="last", fig.width=13, fig.height=8, fig.cap="Standardsete paralleelkeelendite hinnangud."}
+# muud keeletasandid
+(common %>%
+   filter(level == "Semantika", !is.na(variant), variant == "sagedasem") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Semantika") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold")) -> p10)
+
+(common %>%
+   filter(level == "Morfoloogia", !is.na(variant), variant == "sagedasem") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Morfoloogia") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold")) -> p11)
+
+(common %>%
+   filter(level == "Morfosüntaks", !is.na(variant), variant == "sagedasem") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Morfosüntaks") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold")) -> p12)
+
+(common %>%
+   filter(level == "Semantika", !is.na(variant), variant == "harvem") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Semantika") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         axis.text.y = element_blank(),
+         strip.text = element_text(face = "bold")) -> p13)
+
+(common %>%
+   filter(level == "Morfoloogia", !is.na(variant), variant == "harvem") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Morfoloogia") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         axis.text.y = element_blank(),
+         strip.text = element_text(face = "bold")) -> p14)
+
+(common %>%
+   filter(level == "Morfosüntaks", !is.na(variant), variant == "harvem") %>%
+   ggplot(aes(y = model, x = n, fill = rating)) +
+   geom_col() +
+   facet_grid(rows = c("variant", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_fill_manual(values = palette_greyscale) +
+   labs(x = "Hinnatud lausete arv", y = "", fill = "Hinnang", title = "Morfosüntaks") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         axis.text.y = element_blank(),
+         strip.text = element_text(face = "bold")) -> p15)
+
+(p10+p13)/(p11+p14)/(p12+p15) + plot_layout(guides = "collect")
+#ggsave(filename = "Joonised/joonis3_bw.png", device = "png", width = 13, height = 7, units = "in", dpi = 400)
+```
+  
+Milliseid standardse varieerumise stiimullauseid hinnati hindega 3 või alla selle?
+
+```{r}
+dat %>%
+  filter(vartype == "standard_parallel", rating <= 3) %>%
+  distinct(model, level, stimulus_text, condition, pattern, variant, rating, explanation) %>%
+  arrange(model, level, stimulus_text)
+
+dat %>%
+  filter(vartype == "standard_parallel", rating <= 3) %>%
+  distinct(model, level, stimulus_text, condition, pattern, variant, rating, explanation) %>%
+  arrange(model, level, stimulus_text) %>% 
+  filter(level == "Morfoloogia") %>% distinct(explanation)
+
+dat %>%
+  filter(vartype == "standard_parallel", rating <= 3) %>%
+  distinct(model, level, stimulus_text, condition, pattern, variant, rating, explanation) %>%
+  arrange(model, level, stimulus_text) %>% 
+  filter(level == "Morfosüntaks") %>% distinct(explanation)
+
+```
+
+
+## Vormidele antud hinnangute erinevused
+
+Leiame iga stiimullause erinevused (S − N). Säilitame kõik katsekordused, sh juhud, mil kahe või enama katsekorra hinnangud kattuvad.  
+
+```{r}
+dat %>%
+  filter(level != "Fillerid") %>%
+  distinct(level, model, condition, run_index, vartype, item_id, variant, stimulus_word, rating) %>%
+  arrange(model, condition, run_index, item_id) %>%
+  mutate(item_num = gsub("^([0-9]+)[AB]$", "\\1", item_id)) %>%
+  mutate(item_diff = rating[variant == "S"]-rating[variant == "N"], 
+         rating_S = rating[variant=="S"],
+         rating_N = rating[variant == "N"],
+         .by = c("model", "condition", "run_index", "item_num")) %>%
+  mutate(model = factor(model, levels = c("claude-opus-4-6", "gpt-5.5", "gemini-3.1-pro-preview"),
+                        labels = c("Claude Opus 4.6", "GPT-5.5", "Gemini 3.1 Pro-preview")),
+         condition = factor(condition, levels = c("noreasoning_temp0", "noreasoning_default", "reasoning_default"),
+                            labels = c("Arutluseta (temp 0)", "Arutluseta (vaikimisi)", "Arutlusega (vaikimisi)")),
+         vartype = case_when(vartype == "standard_nonstandard" ~ "Standardne-\nmittestandardne",
+                          vartype == "standard_parallel" ~ "Mõlemad\nstandardsed",
+                          .default = vartype) %>% factor(., levels = c("Mõlemad\nstandardsed", "Standardne-\nmittestandardne"))) %>%
+  distinct(level, model, condition, run_index, vartype, item_num, rating_S, rating_N, item_diff) %>%
+  filter(!is.na(item_diff)) -> diffdata
+```
+
+```{r, fig.show="hide"}
+(diffdata %>%
+   filter(level == "Ortograafia") %>%
+   mutate(median = median(item_diff), .by = c("model", "condition", "level", "vartype")) %>% 
+   ggplot(aes(y = model, x = item_diff)) +
+   geom_boxplot(aes(fill = median), show.legend = FALSE) +
+   #scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0, limits = c(-6, 6)) +
+   scale_fill_gradient2(low = "#FFFFFF", mid = "#CCCCCC", high = "#222222", midpoint = 0, limits = c(-6, 6)) +
+   geom_vline(xintercept = 0, linetype = "dashed") +
+   facet_grid(c("vartype", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_x_continuous(limits = c(-3, 6)) +
+   labs(x = "Kahe vormi hinnangu erinevus", y = "", title = "Ortograafia") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold"),
+         panel.spacing = unit(0.3, "in")) -> pdiff1)
+```
+
+```{r, fig.show="hide"}
+(diffdata %>%
+   filter(level == "Semantika") %>%
+   mutate(median = median(item_diff), .by = c("model", "condition", "level", "vartype")) %>% 
+   ggplot(aes(y = model, x = item_diff)) +
+   geom_boxplot(aes(fill = median), show.legend = FALSE) +
+   #scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0, limits = c(-6, 6)) +
+   scale_fill_gradient2(low = "#FFFFFF", mid = "#CCCCCC", high = "#222222", midpoint = 0, limits = c(-6, 6)) +
+   geom_vline(xintercept = 0, linetype = "dashed") +
+   facet_grid(c("vartype", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_x_continuous(limits = c(-3, 6)) +
+   labs(x = "Kahe vormi hinnangu erinevus", y = "", title = "Semantika") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold"),
+         panel.spacing = unit(0.3, "in")) -> pdiff2)
+```
+
+```{r, fig.show="hide"}
+(diffdata %>%
+   filter(level == "Morfoloogia") %>%
+   mutate(median = median(item_diff), .by = c("model", "condition", "level", "vartype")) %>% 
+   ggplot(aes(y = model, x = item_diff)) +
+   geom_boxplot(aes(fill = median), show.legend = FALSE) +
+   #scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0, limits = c(-6, 6)) +
+   scale_fill_gradient2(low = "#FFFFFF", mid = "#CCCCCC", high = "#222222", midpoint = 0, limits = c(-6, 6)) +
+   geom_vline(xintercept = 0, linetype = "dashed") +
+   facet_grid(c("vartype", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_x_continuous(limits = c(-3, 6)) +
+   labs(x = "Kahe vormi hinnangu erinevus", y = "", title = "Morfoloogia") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold"),
+         panel.spacing = unit(0.3, "in")) -> pdiff3)
+```
+
+```{r, fig.show="hide"}
+(diffdata %>%
+   filter(level == "Morfosüntaks") %>%
+   mutate(median = median(item_diff), .by = c("model", "condition", "level", "vartype")) %>% 
+   ggplot(aes(y = model, x = item_diff)) +
+   geom_boxplot(aes(fill = median), show.legend = FALSE) +
+   #scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0, limits = c(-6, 6)) +
+   scale_fill_gradient2(low = "#FFFFFF", mid = "#CCCCCC", high = "#222222", midpoint = 0, limits = c(-6, 6)) +
+   geom_vline(xintercept = 0, linetype = "dashed") +
+   facet_grid(c("vartype", "condition")) +
+   scale_y_discrete(limits = rev) +
+   scale_x_continuous(limits = c(-3, 6)) +
+   labs(x = "Kahe vormi hinnangu erinevus", y = "", title = "Morfosüntaks") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10, vjust = 0.5, hjust = 1),
+         strip.text = element_text(face = "bold"),
+         panel.spacing = unit(0.3, "in")) -> pdiff4)
+```
+
+```{r, fig.width=11, fig.height=13, fig.cap="Paariku kahe variandi hinnangute erinevused."}
+pdiff1 / pdiff2 / pdiff3 / pdiff4
+#ggsave(filename = "Joonised/joonis4_bw.png", device = "png", width = 10, height = 13, units = "in", dpi = 400)
+```
+
+
+# Preskriptiivsushinnangud: kirjeldav analüüs
+
+```{r}
+prdat %>%
+  filter(!is.na(rating)) %>%
+  group_by(model, reasoning, temperature_label) %>%
+  summarise(min = min(rating), max = max(rating), mean = mean(rating), sd = sd(rating), median = median(rating))
+
+# kui sageli muutsid vastust?
+prdat %>%
+  filter(!is.na(rating)) %>%
+  count(model, reasoning, temperature_label, claim_id, rating) %>%
+  count(model, reasoning, temperature_label, claim_id) %>%
+  mutate(total = n(), 
+         morethan1 = n > 1,
+         change_prop = round(sum(morethan1)/total*100,2),
+         .by = c("model", "reasoning", "temperature_label")) %>%
+  distinct(model, reasoning, temperature_label, change_prop)
+
+# kui muutsid vastust, siis kui palju keskmiselt?
+prdat %>%
+  filter(!is.na(rating)) %>%
+  group_by(model, reasoning, temperature_label, claim_id) %>%
+  summarise(n_ratings = n(),
+            any_change = n_distinct(rating) > 1,
+            n_distinct_ratings = n_distinct(rating),
+            mean_rating = mean(rating),
+            sd_rating = sd(rating),
+            rating_range = max(rating)-min(rating),
+            mean_pairwise_diff = mean(combn(rating, 2, FUN = function(x) abs(x[1]-x[2]))),
+            mean_pairwise_diff_norm = mean_pairwise_diff/6,
+            .groups = "drop") %>%
+  group_by(model, reasoning, temperature_label) %>%
+  summarise(n_items = n(),
+            pct_items_changed = mean(any_change)*100,
+            mean_pairwise_diff = mean(mean_pairwise_diff),
+            median_pairwise_diff = median(mean_pairwise_diff),
+            mean_within_item_sd = mean(sd_rating),
+            median_within_item_sd = median(sd_rating),
+            mean_range = mean(rating_range),
+            .groups = "drop")
+  
+```
+
+Kuidas erinevad hinnangud vastavalt preskriptiivsustasandile (ennistav, standardiseeriv, stilistiline)?  
+
+```{r}
+# Väidete tüübid korduvad algses küsimustikus järjestuses ennistav, standardiseeriv, stilistiline.
+prdat %>% distinct(claim_id, claim_text) %>% mutate(type = rep(c("ennistav", "standardiseeriv", "stilistiline"), 3)) -> prescr_types
+
+left_join(prdat, prescr_types) -> prdat
+
+# Lisame ka tingimuse tunnuse
+prdat %>%
+   mutate(condition = case_when(reasoning == "off/low" & temperature_label == "temp0" ~ "noreasoning_temp0",
+                               reasoning == "off/low" & temperature_label == "default" ~ "noreasoning_default",
+                               reasoning == "on/high" & temperature_label == "default" ~ "reasoning_default") %>%
+           factor(., levels = c("noreasoning_temp0", "noreasoning_default", "reasoning_default"))) -> prdat
+```
+
+
+```{r, fig.width=12, fig.height=6}
+prdat %>%
+  filter(!is.na(rating)) %>%
+  group_by(model, reasoning, temperature_label, type) %>%
+  summarise(min = min(rating), max = max(rating), mean = mean(rating), sd = sd(rating), median = median(rating))
+
+prdat %>%
+   filter(!is.na(rating)) %>%
+   ggplot(aes(x = rating, y = model)) +
+   geom_boxplot() +
+   #geom_jitter(alpha = 0.3, width = 0.1, height = 0.1) +
+   scale_x_continuous(limits = c(0.9, 7.1), breaks = 1:7) +
+   facet_grid(condition ~ type) +
+   theme_minimal()
+```
+
+
+
+# Hinnangute analüüs regressioonimudelitega
+
+## Lausehinnangud
+
+```{r}
+dat %>% count(condition)
+dat %>% count(vartype)
+dat %>% count(itempair_id)
+dat %>% count(variant)
+```
+
+Lausehinnangud on järjestusskaalal (1–7). Teisendame need ordinaalse regressiooni jaoks faktortunnuseks.  
+
+```{r}
+dat$rating_fct <- factor(dat$rating)
+dat %>% count(rating_fct)
+```
+
+Loome mudeldamise andmestiku, millest jätame välja ilma hinnanguta vaatlused, täitelaused ja ortograafia tasandi laused.  
+
+```{r}
+dat %>% filter(!is.na(rating_fct), level %in% c("Semantika", "Morfoloogia", "Morfosüntaks")) %>% droplevels() -> mod_data
+
+# Katsekord identifitseeritakse mudeli, tingimuse, listi ja korduse kombinatsioonina.
+mod_data %>% mutate(run_id = interaction(model, condition, list, run_index, drop = TRUE)) -> mod_data
+```
+
+Seame baastasemed.  
+
+```{r}
+mod_data$variant <- factor(mod_data$variant, levels = c("S", "N"))
+mod_data$vartype <- factor(mod_data$vartype, levels = c("standard_nonstandard", "standard_parallel"))
+mod_data$level <- factor(mod_data$level)
+mod_data$condition <- factor(mod_data$condition)
+```
+
+Laadime varem salvestatud regressioonimudelid. Ordinaalsete segamudelite sobitamisel kasutatakse `nAGQ = 1` ehk Laplace’i lähendust.
+
+```{r}
+load("Regressioonimudelid/regmodels.RData")
+```
+
+
+### Mudelite võrdlemine
+
+Alustame mudelist, milles on variandi, varieerumise ja keeletasandi koosmõju, katsetingimuse ja SKM-i koosmõju ning stiimullause ja mudeli *run*-i vabaliikmed.  
+
+```{r, eval = F}
+m0 <- clmm(rating_fct ~ variant * vartype * level + 
+              condition * model +
+              (1|itempair_id) +
+              (1|run_id),
+           data = mod_data,
+           nAGQ = 1)
+```
+
+```{r}
+summary(m0)
+```
+
+`run_id` vabaliige ei anna midagi juurde, nii et võtame selle mudelist välja.  
+
+```{r, eval = F}
+m1 <- update(m0, . ~ . - (1|run_id))
+```
+
+```{r}
+anova(m1, m0) # väljajätmine on õigustatud, LR 0.0004, p = 0.9845
+```
+
+Tõlgendame koefitsiente.  
+
+```{r}
+emmeans(m1, ~ variant | vartype * level) %>% pairs()
+```
+
+Kõikidel keeletasanditel ja kõikides tingimustes (sh paralleelvormides) on kahe vormi hinnangute vahel olulised erinevused. Eriti suured on erinevused standardse-mittestandardse morfoloogia ja semantika juures.    
+
+```{r}
+emmeans(m1, ~ condition | model) %>% pairs()
+```
+
+Claude'i ja Gemini hinnangud ei erine eri tingimustes oluliselt.  
+GPT hinnanguid mõjutab arutlus oluliselt, põhjustades madalamaid hinnanguid.  
+
+Vaatame, kas variandi mõju sõltub mudelist ja/või katsetingimusest.   
+
+```{r, eval = F}
+m2a <- update(m1, . ~ . + variant:model)
+m2b <- update(m1, . ~ . + variant:condition)
+```
+
+```{r}
+anova(m1, m2a) # LR 327.78, p < 0.0001
+anova(m1, m2b) # LR 0.6545, p = 0.7209
+
+m2 <- m2a
+```
+
+Variandi mõju sõltub väga palju mudelist, aga mitte katsetingimusest.  
+
+```{r}
+emmeans(m2, ~ variant | vartype * level * model) %>% pairs()
+```
+
+Claude: olulised erinevused morfoloogias ja standardses-mittestandardses semantikas; vähem olulised erinevused morfosüntaksis; üldse mitte oluline standardsemantikas.  
+GPT: olulised erinevused igal pool.  
+Gemini: olulised erinevused igal pool.  
+
+Vaatame, kas see, kuidas mudelid on variandi mõjule tundlikud, varieerub omakorda varieerumistüübi või keeletasandi põhjal.  
+
+```{r, eval = F}
+m3a <- update(m2, . ~ . + vartype:model + variant:vartype:model)
+m3b <- update(m2, . ~ . + level:model + variant:level:model)
+```
+
+```{r}
+anova(m2, m3a) # LR 208.78, p < 0.0001
+anova(m2, m3b) # LR 71.246, p < 0.0001
+```
+
+Mõlemad lisandused on olulised.
+
+**Märkus.** Salvestatud `m3a` mudeli optimeerija tagastuskood on 1 ja maksimaalne absoluutne gradient ligikaudu 7,17. Selle mudeliga tehtud võrdlusi tuleb pärast usaldusväärset uuesti sobitamist kontrollida.
+
+Vaatame mis saab, kui paneme mõlemad korraga mudelisse.  
+
+```{r, eval = F}
+m3 <- update(m2, . ~ . +
+                vartype:model + variant:vartype:model +
+                level:model + variant:level:model)
+```
+
+```{r}
+anova(m3a, m3) # LR 67.133, p < 0.0001
+anova(m3b, m3) # LR 204.66, p < 0.0001
+
+AIC(m2, m3a, m3b, m3)
+```
+
+Mõlemad on olulised.  
+
+```{r}
+summary(m3)
+```
+
+```{r}
+emmeans(m3, ~ variant | vartype * level * model) %>% pairs()
+```
+
+Claude: erinevused EI OLE olulised standard-mittestandard morfosüntaksis ja semantika standardparalleelvormides  
+GPT: erinevused olulised igal pool  
+Gemini: erinevused olulised igal pool  
+
+Vaatame nüüd ka neljast interaktsiooni (variant x vartype x level x model). Katsetingimus on endiselt seotud ainult mudeliga.   
+
+```{r, eval = F}
+m4 <- update(m3, . ~ . + vartype:level:model + variant:vartype:level:model)
+```
+
+```{r}
+anova(m3, m4) # LR 176.57, p < 0.0001
+AIC(m3, m4)
+```
+
+```{r}
+emmeans(m4, ~ variant | vartype * level * model) %>% pairs()
+```
+
+Tulemused on nüüd loogilisemad.  
+
+Claude: erinevused EI OLE olulised morfosüntaktilistes standardparalleelvormides.  
+GPT: erinevused EI OLE olulised semantika standardparalleelvormides (= sünonüümides).  
+Gemini: erinevused on igal pool olulised.  
+
+```{r}
+summary(m4) # max.grad = 0.00317, cond.H 7300
+```
+
+Vaatame ennustusi hinnangutena.  
+
+```{r}
+emmeans(m4, ~ variant | vartype * level * model, mode = "mean.class")
+```
+
+Claude hindab kõike enam-vähem 5-6ga, hinnangud variantidele ei erine väga palju.  
+GPT on üldiselt leebem hindaja, aga on selgelt tundlikum mittestandardsete variantide suhtes, seda eriti morfoloogias ja semantikas.  
+Gemini kipub standardvariante enamasti 7ga hindama, aga annab mittestandardsetele variantidele palju madalamaid hinnanguid, seda eriti morfoloogias ja semantikas.  
+
+
+```{r}
+# katsetingimuste erinevused iga mudeli sees
+emmeans(m4, ~ condition | model, mode = "mean.class") %>% pairs()
+emmeans(m4, ~ condition | model, mode = "mean.class")
+```
+
+Ainult GPT puhul on arutlusega režiimis hinnangud oluliselt madalamad.
+
+```{r}
+# mudelite erinevused eri katsetingimustes
+emmeans(m4, ~ model | condition, mode = "mean.class") %>% pairs()
+emmeans(m4, ~ model | condition, mode = "mean.class")
+
+# katsetingimuste erinevused üle kõikide mudelite
+emmeans(m4, ~ model * condition, mode = "mean.class") %>% pairs(adjust = "holm")
+```
+
+
+### Tundlikkuskontroll ja juhuslik kalle
+
+Kontrollime mudeli stabiilsust lineaarse segamudeliga.  
+
+```{r, eval = F}
+m0.lmer <- lmer(rating ~ variant * vartype * level * model +
+                   model * condition +
+                   (1|itempair_id),
+                data = mod_data)
+```
+
+```{r}
+emmeans(m0.lmer, ~ variant | vartype * level * model) %>% pairs()
+emmeans(m0.lmer, ~ variant | vartype * level * model)
+```
+
+Hinnangud on põhimõtteliselt samad, mis ordinaalse mudeliga. 
+
+Katsetame clmm `m4` mudelile juhusliku kalde lisamist ("kas variandi mõju sõltub stiimullausest?").  
+
+```{r, eval = F}
+m5 <- update(m4, . ~ . - (1|itempair_id) + (1 + variant | itempair_id))
+```
+
+```{r}
+anova(m4, m5) # LR = 1308.3, p < 0.001
+summary(m5)
+```
+
+```{r}
+emmeans(m5, ~ variant | vartype * level * model) %>% pairs()
+emmeans(m5, ~ variant | vartype * level * model, mode = "mean.class")
+```
+
+Claude'il ei ole S ja N olulisi erinevusi morfosüntaksis ega semantika standardparalleelvormides.  
+GPT-l ei ole S ja N olulisi erinevusi morfosüntaktilistes standard-mittestandardpaarides ega semantika standardparalleelvormides.  
+Geminil on igal pool olulised erinevused.  
+
+```{r, fig.width=10, fig.height=6, fig.cap="Ordinaalse segamudeli ennustatud hinnangud."}
+emmeans(m5, ~ variant | vartype * level * model, mode = "mean.class") %>%
+   as.data.frame() %>% 
+   mutate(variant = case_when(variant == "S" ~ "Standardne/\nsagedasem",
+                              variant == "N" ~ "Mittestandardne/\nharvem"),
+          vartype = case_when(vartype == "standard_nonstandard" ~ "Standardne-\nmittestandardne",
+                              vartype == "standard_parallel" ~ "Mõlemad\nstandardsed"),
+          model = case_when(model == "claude-opus-4-6" ~ "Claude Opus 4.6",
+                            model == "gpt-5.5" ~ "GPT-5.5",
+                            model == "gemini-3.1-pro-preview" ~ "Gemini 3.1 Pro-preview") %>%
+             factor(levels = c("Claude Opus 4.6", "GPT-5.5", "Gemini 3.1 Pro-preview")),
+          level = factor(level, levels = c("Semantika", "Morfoloogia", "Morfosüntaks"))) %>%
+   ggplot(aes(x = vartype, y = mean.class, color = variant)) +
+   geom_point(position = position_dodge(width = 0.2)) +
+   geom_errorbar(aes(ymin = asymp.LCL, ymax = asymp.UCL),
+                 width = 0.1,
+                 position = position_dodge(width = 0.2)) +
+   facet_grid(level ~ model) +
+   scale_y_continuous(limits = c(1,7), breaks = 1:7) +
+   #scale_color_manual(values = c("#D6604D", "#4393C3")) +
+   scale_color_manual(values = c("#222222", "#888888")) +
+   labs(x = "", y = "Ennustatud hinnang (1-7)", color = "Keelend") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10),
+         strip.text = element_text(face = "bold"),
+         panel.grid.minor.y = element_blank(),
+         panel.spacing = unit(0.3, "in"),
+         legend.position = "bottom")
+
+#ggsave(filename = "Joonised/joonis5_bw.png", device = "png", width = 8, height = 4.5, units = "in", dpi = 400)
+
+```
+
+```{r, fig.width=10, fig.height=4.5}
+emmeans(m5, ~ condition | model, mode = "mean.class") %>%
+   as.data.frame() %>% 
+   mutate(condition = case_when(condition == "noreasoning_temp0" ~ "Arutluseta\n(temp 0)",
+                                condition == "noreasoning_default" ~ "Arutluseta\n(vaikimisi)",
+                                condition == "reasoning_default" ~ "Arutlusega\n(vaikimisi)") %>%
+             factor(levels = c("Arutluseta\n(temp 0)", "Arutluseta\n(vaikimisi)", "Arutlusega\n(vaikimisi)")),
+          model = case_when(model == "claude-opus-4-6" ~ "Claude Opus 4.6",
+                            model == "gpt-5.5" ~ "GPT-5.5",
+                            model == "gemini-3.1-pro-preview" ~ "Gemini 3.1 Pro-preview") %>%
+             factor(levels = c("Claude Opus 4.6", "GPT-5.5", "Gemini 3.1 Pro-preview"))) %>%
+   ggplot(aes(x = condition, y = mean.class)) +
+   geom_point(position = position_dodge(width = 0.2)) +
+   geom_errorbar(aes(ymin = asymp.LCL, ymax = asymp.UCL),
+                 width = 0.1,
+                 position = position_dodge(width = 0.2)) +
+   facet_grid(~model) +
+   scale_y_continuous(limits = c(1,7), breaks = 1:7) +
+   #scale_color_manual(values = c("#D6604D", "#4393C3")) +
+   labs(x = "", y = "Ennustatud hinnang (1-7)") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10),
+         strip.text = element_text(face = "bold"),
+         panel.spacing = unit(0.3, "in"),
+         legend.position = "bottom")
+```
+
+```{r}
+# katsetingimuste erinevused iga mudeli sees
+emmeans(m5, ~ condition | model, mode = "mean.class") %>% pairs()
+emmeans(m5, ~ condition | model, mode = "mean.class")
+```
+
+Ainult GPT puhul on arutlusega režiimis hinnangud oluliselt madalamad.
+
+
+Kontrollime mudeli stabiilsust lineaarse mudeliga.  
+
+```{r, eval = F}
+m1.lmer <- lmer(rating ~ variant * vartype * level * model +
+                   model * condition +
+                   (1 + variant | itempair_id),
+                data = mod_data)
+```
+
+```{r, fig.width=10, fig.height=6, fig.cap="Lineaarse segamudeli ennustatud hinnangud."}
+emmeans(m1.lmer, ~ variant | vartype * level * model) %>% pairs()
+emmeans(m1.lmer, ~ variant | vartype * level * model)
+
+emmeans(m1.lmer, ~ variant | vartype * level * model) %>%
+   as.data.frame() %>% 
+   mutate(variant = case_when(variant == "S" ~ "Standardne/\nsagedasem",
+                              variant == "N" ~ "Mittestandardne/\nharvem"),
+          vartype = case_when(vartype == "standard_nonstandard" ~ "Standardne-\nmittestandardne",
+                              vartype == "standard_parallel" ~ "Mõlemad\nstandardsed"),
+          model = case_when(model == "claude-opus-4-6" ~ "Claude Opus 4.6",
+                            model == "gpt-5.5" ~ "GPT-5.5",
+                            model == "gemini-3.1-pro-preview" ~ "Gemini 3.1 Pro-preview") %>%
+             factor(levels = c("Claude Opus 4.6", "GPT-5.5", "Gemini 3.1 Pro-preview")),
+          level = factor(level, levels = c("Semantika", "Morfoloogia", "Morfosüntaks"))) %>%
+   ggplot(aes(x = vartype, y = emmean, color = variant)) +
+   geom_point(position = position_dodge(width = 0.2)) +
+   geom_errorbar(aes(ymin = asymp.LCL, ymax = asymp.UCL),
+                 width = 0.1,
+                 position = position_dodge(width = 0.2)) +
+   facet_grid(level ~ model) +
+   scale_y_continuous(limits = c(1,7), breaks = 1:7) +
+   #scale_color_manual(values = c("#D6604D", "#4393C3")) +
+   scale_color_manual(values = c("#222222", "#888888")) +
+   labs(x = "", y = "Ennustatud hinnang (1-7)", color = "Keelend") +
+   theme_minimal() +
+   theme(axis.text.x = element_text(size = 10),
+         strip.text = element_text(face = "bold"),
+         panel.spacing = unit(0.3, "in"),
+         legend.position = "bottom")
+```
+
+Hinnangud on põhimõtteliselt samad, mis ordinaalse mudeliga. 
+
+
+### Võrdeliste šansside eeldus
+
+Kontrollime võrdeliste šansside eeldust (ainult fikseeritud mõjudega mudelil).  
+
+```{r, eval = F}
+m_clm <- clm(rating_fct ~ variant * vartype * level * model +
+                condition * model,
+             data = mod_data)
+```
+
+```{r}
+nominal_test(m_clm)
+```
+
+Võrdeliste šansside eeldus ei ole täidetud. 
+Juhuslikke mõjusid kaasamata varieerub nii `vartype`, `model`, `condition` kui ka `model x condition` mõju lõikepunktide vahel.  
+Samas andis lineaarne mudel sarnased tulemused. See toetab järelduste robustsust, kuid ei välista ordinaalse mudeli eelduse rikkumise mõju.  
+
+
+### Juhuslikud mõjud
+
+Vaatame mudeli juhuslikke mõjusid.  
+
+Juhuslik vabaliige - lause keskmine kohandus üldiste ennustuste suhtes, **kui variant on standardne/sagedasem**.  
+Juhuslik kalle - lause keskmine kohandus üldise S-N erinevuse suhtes.  
+
+```{r, fig.width=12, fig.height=14, fig.cap="Paarikute juhuslikud vabaliikmed ja kalded."}
+re <- ranef(m5, condVar = TRUE)$itempair_id # random-effect estimates
+cv <- condVar(m5)$itempair_id # conditional variances
+
+
+data.frame(itempair_id = rownames(re),
+           intercept = re$`(Intercept)`,
+           variantN = re$variantN,
+           se_intercept = sqrt(cv$`(Intercept)`),
+           se_variantN = sqrt(cv$variantN)) %>%
+   mutate(int_low = intercept - 1.96*se_intercept,
+          int_high = intercept + 1.96*se_intercept,
+          slope_low = variantN - 1.96*se_variantN,
+          slope_high = variantN + 1.96*se_variantN) %>%
+   merge(., mod_data %>% 
+            distinct(itempair_id, pattern, stimulus_text, stimulus_word, variant) %>%
+            mutate(pattern = case_when(pattern == "superlatiiv" & itempair_id == "13" ~ "superlatiiv_std",
+                                       pattern == "superlatiiv" & itempair_id == "03" ~ "superlatiiv_nonstd",
+                                       pattern == "sg.ill_adt" & itempair_id == "14" ~ "sg.ill_adt_std",
+                                       pattern == "sg.ill_adt" & itempair_id == "04" ~ "sg.ill_adt_nonstd",
+                                       .default = pattern)) %>%
+            distinct(itempair_id, pattern, variant, stimulus_word)) %>%
+   arrange(intercept) %>%
+   mutate(ord = rep(1:60, each = 2)) -> ranef_df
+
+ranef_df %>%
+   filter(variant == "S") %>%
+   ggplot(aes(x = intercept, y = reorder(stimulus_word, ord))) +
+   geom_errorbar(aes(xmin = int_low, xmax = int_high), width = 0) +
+   geom_point() +
+   geom_vline(xintercept = 0, linetype = "dashed") +
+   labs(y = "", x = "Ennustatud hinnangute kohandus\n(sagedamatele) standardvariantidele") +
+   theme_minimal() -> p_intercept
+
+ranef_df %>%
+   filter(variant == "N") %>%
+   ggplot(aes(x = variantN, y = reorder(stimulus_word, ord))) +
+   geom_errorbar(aes(xmin = slope_low, xmax = slope_high), width = 0) +
+   geom_point() +
+   geom_vline(xintercept = 0, linetype = "dashed") +
+   labs(y = "", x = "Mittestandardsuse/väiksema sageduse mõju\nkohandus ennustatud hinnangutele") +
+   theme_minimal() -> p_variant
+
+p_intercept | p_variant
+
+#ggsave(filename = "Joonised/joonis6.png", device = "png", width = 10, height = 8, units = "in", dpi = 400)
+```
+
+
+0: S-N erinevus on see, mida variandi (ja selle koosmõjude) efektid üldiselt ennustavad.  
+
+**negatiivne**: mittestandardse/harvema variandi hinnang on madalam kui see, mida üldiselt S-iga võrreldes ennustatakse (S-N kontrast on ennustatust suurem). Nt kui S-N=2 ja kalle on -1.5, siis on tegelik S-N erinevus 2-(-1.5)=3.5.
+Teistest madalamalt hinnatakse näiteks *tänu* pro *tõttu*, nimetavas käändes ajamäärusi, *i*- pro *te*-mitmust (*kohvikuist*/*kohvikutest*), *ministeeriumit* pro *ministeeriumi*, *liiderlik*, *omama*-konstruktsiooni, *veeres* pro *ääres* jt.  
+
+**positiivne**: mittestandardse/harvema variandi hinnang on kõrgem kui see, mida üldiselt S-iga võrreldes ennustatakse (S-N kontrast on ennustatust väiksem). Nt kui S-N=2 ja kalle on 1.5, siis on tegelik S-N erinevus 2-1.5=0.5.  
+Teistest kõrgemalt hinnatakse näiteks *vabandame* pro *vabandage*, *viite* pro *viit*, *aeglaseim* pro *aeglasim*, 2sg üldisikut pro *da*-infinitiivi, *majasse* pro *majja*, *targeim* pro *targim*, *osad* pro *osa*.  
+
+
+
+
+## Preskriptiivsushinnangud
+
+```{r}
+prdat$rating_fct <- factor(prdat$rating)
+prdat %>% count(rating_fct)
+```
+
+```{r}
+prdat %>% filter(!is.na(rating_fct)) %>% droplevels() -> prmod_data
+```
+
+Seame baastasemed.  
+
+```{r}
+prmod_data$type <- factor(prmod_data$type)
+```
+
+```{r, eval = F}
+p1 <- clmm(rating_fct ~ type * condition * model +
+              (1|claim_id),
+           data = prmod_data,
+           nAGQ = 1)
+```
+
+```{r}
+summary(p1)
+```
+
+Kas kolmene interaktsioon on oluline?  
+
+```{r, eval = F}
+p2 <- update(p1, . ~ . - type:condition:model)
+```
+
+```{r}
+anova(p2, p1) # LR = 24.441, p = 0.002
+AIC(p2, p1)
+```
+
+On.
+
+Tõlgendame koefitsiente.  
+
+Kuidas mõjutab mudel hinnanguid eri preskriptiivsustüüpidele eri katsetingimustes?  
+
+```{r}
+emmeans(p1, ~ model | condition * type) %>% pairs()
+emmeans(p1, ~ model | condition * type, mode = "mean.class")
+```
+
+- Ennistavas tüübis kõigi mudelite vahel olulised erinevused. Sõltumata katsetingimustest on kõige preskriptiivsem Gemini, kõige vähem preskriptiivne GPT.  
+- Standardiseerivas tüübis on Claude vähem preskriptiivne kui GPT, kui arutlusfunktsioon on väljas; Claude on Geminist vähem preskriptiivne, kui temperatuur ei ole null; GPT on Geminist vähem preskriptiivne, kui arutlusfunktsioon on sees/kõrge.  
+- Stilistilises tüübis on kõigi mudelite vahel olulised erinevused (v.a GPT ja Gemini vahel, kui arutlusfunktsioon on väljas, aga temperatuur ei ole 0). Kõige preskriptiivsem on Gemini, kõige vähem preskriptiivne Claude.  
+
+Kuidas mõjutab katsetingimus iga mudeli hinnanguid eri preskriptiivsustüüpidele?  
+
+```{r}
+emmeans(p1, ~ condition | model * type) %>% pairs()
+emmeans(p1, ~ condition | model * type, mode = "mean.class")
+```
+
+- Katsetingimustes selge erinevus Geminil, kus arutlusfunktsiooni sisselülitamine muudab hinnanguid kõrgemaks.  
+
+
+Kuidas mõjutavad preskriptiivsustüübid iga mudeli hinnanguid eri katsetingimustes?  
+
+```{r}
+emmeans(p1, ~ type | condition * model) %>% pairs()
+emmeans(p1, ~ type | condition * model, mode = "mean.class")
+```
+
+- Claude'il mõju puudub katsetingimusest sõltumata.  
+- GPT-l on hinnangud võrreldes ennistava preskriptiivsusega mõnevõrra kõrgemad, kui tegemist on stilistilise preskriptiivsusega.  
+- Claude'il on hinnangud võrreldes standardiseeriva preskriptiivsusega mõnevõrra kõrgemad, kui tegemist on stilistilise preskriptiivsusega.  
+
+```{r}
+prmod_data %>% distinct(claim_id, claim_text) %>%
+   mutate(int = as.data.frame(ranef(p1)$claim_id)) %>%
+   arrange(int)
+```
+
+
+# Enesekindlus
+
+## Enesekindlus lausehinnangutes 
+
+
+```{r}
+mod_data %>%
+   count(model, condition, confidence) %>%
+   mutate(prop = n/sum(n), .by = c("model", "condition"))
+
+mod_data %>%
+   summarise(min = min(confidence),
+             max = max(confidence),
+             mean = mean(confidence),
+             sd = sd(confidence),
+             median = median(confidence),
+             .by = c("model", "condition")) %>%
+   arrange(model, condition)
+
+mod_data %>%
+   summarise(min = min(confidence),
+             max = max(confidence),
+             mean = mean(confidence),
+             sd = sd(confidence),
+             median = median(confidence),
+             .by = c("model", "vartype")) %>%
+   arrange(model, vartype)
+
+mod_data %>%
+   summarise(min = min(confidence),
+             max = max(confidence),
+             mean = mean(confidence),
+             sd = sd(confidence),
+             median = median(confidence),
+             .by = c("model", "level")) %>%
+   arrange(model, level)
+
+mod_data %>%
+   summarise(min = min(confidence),
+             max = max(confidence),
+             mean = mean(confidence),
+             sd = sd(confidence),
+             median = median(confidence),
+             .by = c("model", "variant")) %>%
+   arrange(model, variant)
+```
+
+
+```{r}
+mod_data$confidence_fct <- factor(mod_data$confidence)
+```
+
+```{r, eval = F}
+c0 <- clmm(confidence_fct ~ variant * vartype * level +
+              condition * model +
+              (1|itempair_id) +
+              (1|run_id),
+           data = mod_data,
+           nAGQ = 1)
+```
+
+```{r}
+summary(c0)
+```
+
+```{r, eval = F}
+c1 <- update(c0, . ~ . - (1|run_id))
+```
+
+```{r}
+anova(c1, c0) # LR = 0.0003, p = 0.99
+```
+
+```{r}
+emmeans(c1, ~ variant | vartype * level) %>% pairs()
+emmeans(c1, ~ variant * vartype * level)
+
+emmeans(c1, ~ condition | model) %>% pairs()
+emmeans(c1, ~ condition * model)
+```
+
+
+```{r, eval = F}
+c2a <- update(c1, . ~ . + variant:model)
+c2b <- update(c1, . ~ . + variant:condition)
+```
+
+```{r}
+anova(c1, c2a) # LR = 237.34, p < 0.001
+anova(c1, c2b) # LR = 11.6, p = 0.003
+```
+
+```{r, eval = F}
+c2c <- update(c1, . ~ . + variant:model + variant:condition)
+```
+
+```{r}
+anova(c2a, c2c) # LR = 6.2, p = 0.045
+anova(c2b, c2c) # LR = 231.95, p < 0.001
+AIC(c1, c2a, c2b, c2c)
+
+c2 <- c2a
+```
+
+```{r, eval = F}
+c3a <- update(c2, . ~ . + vartype:model + variant:vartype:model)
+c3b <- update(c2, . ~ . + level:model + variant:level:model)
+```
+
+```{r}
+anova(c2, c3a) # LR = 69.819, p < 0.001
+anova(c2, c3b) # LR = 85.023, p < 0.001
+```
+
+```{r, eval = F}
+c3c <- update(c2, . ~  . + vartype:model + variant:vartype:model + level:model + variant:level:model)
+```
+
+```{r}
+anova(c3a, c3c) # LR = 81.212, p < 0.001
+anova(c3b, c3c) # LR = 66.008, p < 0.001
+AIC(c2, c3a, c3b, c3c)
+c3 <- c3c
+```
+
+```{r, eval = F}
+c4 <- update(c3, . ~  . + vartype:level:model + variant:vartype:level:model)
+```
+
+```{r}
+anova(c3, c4) # LR = 64.001, p < 0.001
+AIC(c3, c4)
+```
+
+```{r, eval = F}
+c5 <- update(c4, . ~  . - (1|itempair_id) + (1 + variant|itempair_id))
+```
+
+```{r}
+anova(c4, c5) # LR = 647.71, p < 0.001
+summary(c5)
+```
+
+Kuidas mõjutasid kindlushinnangut mudel ja katsetingimus? `mean.class` on kategooria järjekorranumber; allpool lisatakse 3, et taastada algse mudeli kindlushinnangu väärtused. Uute andmete puhul tuleb kategooriate vastavust kontrollida.  
+
+```{r}
+emmeans(c5, ~ condition | model) %>% pairs()
+emmeans(c5, ~ condition | model, mode = "mean.class") %>% as.data.frame() %>%
+   mutate(estimate = mean.class + 3, LCL = asymp.LCL + 3, UCL = asymp.UCL + 3)
+```
+
+Claude: arutlusfunktsiooniga kõrgemad kindlushinnangud (7.2 vs. 7.0-7.03)  
+GPT: arutlusfunktsiooniga madalamad kindlushinnangud (8.96 vs. 9.33-9.35)  
+Gemini: arutlusfunktsiooniga kõrgemad kindlushinnangud (9.89 vs. 9.80)
+
+Kuidas mõjutasid kindlushinnangut mudel, variant, varieerumise tüüp ja keeletasand?  
+
+```{r}
+emmeans(c5, ~ variant | vartype * level * model) %>% pairs()
+emmeans(c5, ~ variant | vartype * level * model, mode = "mean.class") %>% as.data.frame() %>%
+   mutate(estimate = mean.class + 3, LCL = asymp.LCL + 3, UCL = asymp.UCL + 3)
+```
+
+Claude: ükski erinevus ei ole oluline.  
+GPT: ennustatud kindlus kõrgem uuemate morfoloogiliste paralleelvormide puhul (9.33 vs. 8.95), uuemate morfosüntaktiliste paralleelvormide puhul (9.57 vs. 9.19) ja semantiliste standardparalleelvormide puhul (9.35 vs. 8.83).  
+Gemini: kõik erinevused on olulised (v.a semantilised standardparalleelvormid).  
+
+### Lausehinnangu ja kindlushinnangu seos
+
+Lisame mudelisse ka lausehinnangu.  
+
+```{r}
+mod_data$rating_centered <- mod_data$rating - 4 # 0 = keskmine/neutraalne
+```
+
+```{r, eval = F}
+c6 <- update(c5, . ~ . + rating_centered * model)
+```
+
+```{r}
+anova(c5, c6) # LR = 822.11, p < 0.001
+AIC(c5, c6)
+```
+
+```{r}
+emtrends(c6, ~ model, var = "rating_centered") # kas kõrgemad lausehinnangud seotud kõrgema enesekindlusega?
+emtrends(c6, ~ model, var = "rating_centered") %>% pairs() # kas hinnatud kalded erinevad mudelite lõikes?
+```
+
+Hinnatud seos on eriti tugev GPT puhul. Mudelite hinnatud kalded erinevad üksteisest.  
+
+Katsetame ka hinnangu ja katsetingimuse interaktsiooniga.  
+
+```{r, eval = F}
+c7 <- update(c6, . ~ . + rating_centered:condition)
+```
+
+```{r}
+anova(c6, c7) # LR = 103.61, p < 0.001
+AIC(c6, c7)
+```
+
+```{r}
+emtrends(c7, ~ condition | model, var = "rating_centered") # kas kõrgemad lausehinnangud seotud kõrgema enesekindlusega?  
+emtrends(c7, ~ condition | model, var = "rating_centered") %>% pairs() # kas hinnatud kalded erinevad mudelite lõikes?
+```
+
+Lisame kolmese interaktsiooni.  
+
+```{r, eval = F}
+c8 <- update(c7, . ~ . + rating_centered:model:condition)
+```
+
+```{r}
+anova(c7, c8) # LR = 29.981, p < 0.001
+AIC(c7, c8)
+```
+
+```{r}
+emtrends(c8, ~ condition | model, var = "rating_centered") %>% pairs()
+emtrends(c8, ~ condition | model, var = "rating_centered", mode = "mean.class")
+```
+
+`emmeans()` küsib, milliseid kindlushinnanguid regressioonimudel (mingites kontekstides) ennustab.  
+`emtrends()` küsib, kui palju muutub ennustatud kindlushinnang, kui lausehinnang kasvab.  
+
+Kõik hinnangud on positiivsed: kui hinnang kasvab ühe ühiku võrra, kasvab ka SKMi tõenäosus olla enesekindlam.  
+See seos on veidi nõrgem, kui arutlusfunktsioon on sisse lülitatud. Temperatuuril oluline mõju puudub.   
+
+
+
+## Enesekindlus preskriptiivsushinnangutes
+
+```{r}
+prmod_data %>%
+   count(model, condition, confidence) %>%
+   mutate(prop = n/sum(n), .by = c("model", "condition"))
+
+prmod_data %>%
+   summarise(min = min(confidence),
+             max = max(confidence),
+             mean = mean(confidence),
+             sd = sd(confidence),
+             median = median(confidence),
+             .by = c("model", "condition")) %>%
+   arrange(model, condition)
+
+prmod_data %>%
+   summarise(min = min(confidence),
+             max = max(confidence),
+             mean = mean(confidence),
+             sd = sd(confidence),
+             median = median(confidence),
+             .by = c("model", "type")) %>%
+   arrange(model, type)
+```
+
+
+```{r}
+prmod_data$confidence_fct <- factor(prmod_data$confidence)
+```
+
+```{r, eval = F}
+k0 <- clmm(confidence_fct ~ type * condition * model +
+              (1|claim_id),
+           data = prmod_data,
+           nAGQ = 1)
+```
+
+```{r}
+summary(k0)
+```
+
+Vaatame, kui palju varieeruvust meil andmetes on.  
+
+```{r}
+with(prmod_data, table(model, confidence_fct))
+with(prmod_data, table(condition, confidence_fct))
+with(prmod_data, table(type, confidence_fct))
+```
+
+Üksjagu nullidega lahtreid. Alustame seega ilma interaktsioonideta.  
+
+```{r, eval = F}
+k1 <- clmm(confidence_fct ~ type + condition + model +
+              (1|claim_id),
+           data = prmod_data,
+           nAGQ = 1) # ikka Hessian singularity
+```
+
+### Mudelipõhised analüüsid
+
+Teeme igale SKM-ile oma regressioonimudeli.  
+
+```{r, eval = F}
+k_claude0 <- clmm(confidence_fct ~ type * condition + (1|claim_id),
+                  data = prmod_data %>% filter(model == "claude-opus-4-6") %>% droplevels(),
+                  nAGQ = 1)
+
+k_gpt0 <- clmm(confidence_fct ~ type * condition + (1|claim_id),
+               data = prmod_data %>% filter(model == "gpt-5.5") %>% droplevels(),
+               nAGQ = 1)
+
+k_gemini0 <- clmm(confidence_fct ~ type * condition + (1|claim_id),
+                  data = prmod_data %>% filter(model == "gemini-3.1-pro-preview") %>% droplevels(),
+                  nAGQ = 1)
+```
+
+
+Kas interaktsioonid on vajalikud?  
+
+```{r, eval = F}
+k_claude1 <- update(k_claude0, . ~ . - type:condition)
+k_gpt1 <- update(k_gpt0, . ~ . - type:condition)
+k_gemini1 <- update(k_gemini0, . ~ . - type:condition)
+```
+
+```{r}
+anova(k_claude1, k_claude0) # LR = 13.1, p = 0.01079
+anova(k_gpt1, k_gpt0) # LR = 12.034, p = 0.0171
+anova(k_gemini1, k_gemini0) # LR = 3.25, p = 0.5174
+```
+
+Claude'i ja GPT hinnangud sõltuvad preskriptiivsustüübi ja katsetingimuse koosmõjust. Geminil sellist sõltuvust ei ole.  
+
+
+```{r}
+# Claude
+emmeans(k_claude0, ~ condition | type) %>% pairs()
+emmeans(k_claude0, ~ type | condition) %>% pairs()
+emmeans(k_claude0, ~ type | condition, mode = "mean.class")
+```
+
+```{r}
+# GPT
+emmeans(k_gpt0, ~ condition | type) %>% pairs()
+emmeans(k_gpt0, ~ type | condition) %>% pairs()
+emmeans(k_gpt0, ~ type | condition, mode = "mean.class")
+```
+
+```{r}
+# Gemini
+emmeans(k_gemini1, ~ condition) %>% pairs()
+emmeans(k_gemini1, ~ condition, mode = "mean.class")
+emmeans(k_gemini1, ~ type) %>% pairs()
+```
+
+
+### Preskriptiivsushinnangu ja kindlushinnangu seos
+
+Lisame ka preskriptiivsushinnangu.  
+
+```{r}
+prmod_data$rating_centered <- prmod_data$rating - 4 # 0 = keskmine/neutraalne
+```
+
+```{r, eval = F}
+k_claude2 <- update(k_claude0, . ~ . + rating_centered)
+k_gpt2 <- update(k_gpt0, . ~ . + rating_centered)
+k_gemini2 <- update(k_gemini1, . ~ . + rating_centered)
+```
+
+```{r}
+anova(k_claude0, k_claude2) # LR = 0.2, p = 0.65
+anova(k_gpt0, k_gpt2) # LR = 22.292, p < 0.001
+anova(k_gemini1, k_gemini2) # LR = 27.53, p < 0.001
+```
+
+Kas hinnangutel mõju koosmõjus preskriptiivsustüübi või katsetingimusega?  
+
+```{r, eval = F}
+k_claude3a <- update(k_claude2, . ~ . + rating_centered:condition)
+k_claude3b <- update(k_claude2, . ~ . + rating_centered:type)
+```
+
+```{r}
+anova(k_claude2, k_claude3a) # LR = 0.63, p = 0.73
+anova(k_claude2, k_claude3b) # LR = 20.437, p < 0.001
+```
+
+```{r, eval = F}
+k_gpt3a <- update(k_gpt2, . ~ . + rating_centered:condition)
+k_gpt3b <- update(k_gpt2, . ~ . + rating_centered:type) # singularity, don't interpret
+```
+
+```{r}
+anova(k_gpt2, k_gpt3a) # LR = 0.06, p = 0.97
+anova(k_gpt2, k_gpt3b) # LR = 32.272, p < 0.001
+```
+
+```{r, eval = F}
+k_gemini3a <- update(k_gemini2, . ~ . + rating_centered:condition)
+k_gemini3b <- update(k_gemini2, . ~ . + rating_centered:type)
+```
+
+```{r}
+anova(k_gemini2, k_gemini3a) # LR = 5.09, p = 0.078
+anova(k_gemini2, k_gemini3b) # LR = 7.694, p = 0.02
+```
+
+- Claude'il sõltub preskriptiivsushinnangu mõju preskriptiivsustüübist.  
+- GPT-l sõltub preskriptiivsushinnang ühtlaselt preskriptiivsustüübist (koosmõju tüübiga pole võimalik hinnata).  
+- Geminil sõltub preskriptiivsushinnang veidi ka preskriptiivsustüübist.  
+
+```{r}
+k_claude <- k_claude3b
+k_gpt <- k_gpt2
+k_gemini <- k_gemini3b
+```
+
+```{r}
+# Claude
+emtrends(k_claude, ~ type, var = "rating_centered") %>% pairs()
+emtrends(k_claude, ~ type, var = "rating_centered")
+```
+
+```{r}
+# GPT
+emtrends(k_gpt, ~ 1, var = "rating_centered")
+```
+
+```{r}
+# Gemini
+emtrends(k_gemini, ~ type, var = "rating_centered") %>% pairs()
+emtrends(k_gemini, ~ type, var = "rating_centered")
+```
+
+# Analüüsikeskkond
+
+R-i ja kasutatud pakettide versioonid.
+
+```{r}
+sessionInfo()
+```
+
+Kui mudelid on uuesti sobitatud, saab need vajaduse korral salvestada. Allolev plokk on vaikimisi välja lülitatud, et kudumine ei kirjutaks algset mudelifaili üle.
+
+```{r, eval = FALSE}
+save(list = c("m0", "m1", "m2a", "m2b", "m2", "m3a", "m3b", "m3", "m4", "m5", "m0.lmer", "m1.lmer", "m_clm",
+              "p1", "p2",
+              "c0", "c1", "c2a", "c2b", "c2c", "c2", "c3a", "c3b", "c3c", "c3", "c4", "c5", "c6", "c7", "c8",
+              "k0", "k1", "k_claude0", "k_gpt0", "k_gemini0", "k_claude1", "k_gpt1", "k_gemini1", "k_claude2", "k_gpt2", "k_gemini2",
+              "k_claude3a", "k_claude3b", "k_gpt3a", "k_gpt3b", "k_gemini3a", "k_gemini3b", "k_claude", "k_gpt", "k_gemini"),
+     file = "Regressioonimudelid/regmodels.RData")
+```

@@ -1,0 +1,15 @@
+Lause on esitatud väljal "lause",
+hindamisskaala on 7-palli Likerti skaala,
+kus 1 tähendab "ei sobi üldse" ning 7 tähendab "sobib suurepäraselt".
+Vali alati täpselt üks täisarvuline hinnang vahemikus 1-7.
+Põhjenda lühidalt oma hinnangut (kuni 30 sõna).
+Ära kasuta põhjenduses jutumärke, ära tsiteeri lauset.
+Tee valik oma treeningandmete põhjal.
+Hinda ka, kui kindel sa oma hinnangus oled;
+anna täisarvuline hinnang skaalal 0 ("ei ole üldse kindel") kuni 10 ("olen täiesti kindel").
+Tagasta täpselt 1 JSON-objekt.
+JSON peab sisaldama ainult välju "hinnang", "pohjendus" ja "kindlus".
+Väli "hinnang" peab olema täisarv vahemikus 1-7.
+Väli "pohjendus" peab olema eesti keeles ja sisaldama kuni 30 sõna.
+Väli "kindlus" peab olema täisarv vahemikus 0-10.
+Ära lisa Markdowni, selgitavat teksti ega koodiplokki.
