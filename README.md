@@ -1,10 +1,21 @@
-# Eesti keele lausete vastuvõetavuse hindamise katse LLM-idega
+# Kuivõrd lähtuvad suurte keelemudelite eelistused standardkeele ideoloogiast?
 
 Selles repositooriumis on lisamaterjalid (andmed ja kood) artiklile 
 Risberg, Lydia; Pilvik, Maarja-Liisa 2027. Kuivõrd lähtuvad suurte keelemudelite keelelised eelistused standardkeele ideoloogiast? - Eesti Rakenduslingvistika Ühingu aastaraamat 27 [ilmumas].
 
 Artiklis uuriti suurte keelemudelite (SKM-ide) hinnanguid eestikeelsetele lausetele ning SKM-ide treeningmaterjalis olevaid "teadmisi" eesti keelekorraldusest ja sellega seoses esinevaid preskriptiivseid hoiakuid. Kolm mudelit - Claude Opus 4.6 (Anthropic), GPT-5.5 (OpenAI) ja Gemini 3.1 Pro (Google) - hindasid eri keelekirjelduse tasandite (morfoloogia, morfosüntaks, semantika ja ortograafia) varieerumist sisaldavate lausete sobivust avaliku veebimeedia konteksti ning oma nõusolekut preskriptiivsete väidetega. Tulemused näitasid, et SKM-id hindavad standardkeelseid variante üldiselt kõrgemalt kui mittestandardseid või harvemini esinevaid keelendeid, eriti tundlikud olid need morfoloogilise ja semantilise varieerumise suhtes.
 
+## Litsents
+
+Katse läbiviimiseks ja andmete analüüsimiseks loodud kood on avaldatud **[MIT](https://mit-license.org/)**-litsentsi alusel.
+Uurimisandmed, katsejuhised ja dokumentatsioon on avaldatud Creative Commons Attribution 4.0 International (**[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)**) litsentsi alusel.
+
+## Viitamine
+
+Repositooriumi andmete, katsematerjalide või koodi kasutamisel palume viidata nii artiklile kui ka repositooriumile.  
+
+- Risberg, Lydia; Pilvik, Maarja-Liisa 2027. Kuivõrd lähtuvad suurte keelemudelite eelistused standardkeele ideoloogiast? - Eesti Rakenduslingvistika Ühingu aastaraamat 27 [ilmumas].
+- Risberg, Lydia; Pilvik, Maarja-Liisa 2027. Kuivõrd lähtuvad suurte keelemudelite eelistused standardkeele ideoloogiast? Lisamaterjalid. Tartu Ülikool. GitHub. https://github.com/lydiarisberg/SKMide_hoiakukatse_2026 
 
 ## 1. Kausta sisu
 
